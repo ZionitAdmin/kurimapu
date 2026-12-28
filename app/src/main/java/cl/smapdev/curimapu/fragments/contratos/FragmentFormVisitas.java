@@ -51,8 +51,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
@@ -132,6 +135,17 @@ public class FragmentFormVisitas extends Fragment {
     private boolean restauracionFallida = false;
     private int[] posSpinnersRestaurar = null;
     private Throwable causaRestauracion = null;
+
+    // TICKET 2547 (actividad 37827) - 2026-12-28: una sola clave unica por formulario de visita nueva. Antes se generaba una clave
+    // distinta en CADA guardado, por lo que guardar dos veces desde el mismo formulario creaba dos visitas. Se crea en
+    // onCreate y se conserva en onSaveInstanceState (si Android recrea la pantalla o mata la app sigue siendo la misma).
+    private static final String ST_CLAVE_VISITA = "restaurar_clave_visita";
+    private String claveVisitaFormulario = null;
+    private AlertDialog avisoVisitaGuardada = null;
+    // TICKET 2547 (actividad 37827) - 2026-12-28: estatico a proposito, para que la pantalla recreada espere al guardado que dejo
+    // corriendo la pantalla anterior (con muchas fotos y replicas puede tardar varios segundos).
+    private static final Object GUARDADO_EN_CURSO = new Object();
+    private ProgressDialog esperaGuardado = null;
 
     private final ArrayList<String> fenologico = new ArrayList<>(),
             planta_voluntaria = new ArrayList<>(), cosecha = new ArrayList<>(),
@@ -220,6 +234,11 @@ public class FragmentFormVisitas extends Fragment {
             restaurarEstado(savedInstanceState);
         }
 
+        // TICKET 2547 (actividad 37827) - 2026-12-28: formulario nuevo (o estado guardado por una version anterior, sin clave)
+        if (claveVisitaFormulario == null || claveVisitaFormulario.isEmpty()) {
+            claveVisitaFormulario = UUID.randomUUID().toString();
+        }
+
         executors = Executors.newSingleThreadExecutor();
 
         cameraLauncher = registerForActivityResult(new ActivityResultContracts.TakePicture(),
@@ -256,6 +275,9 @@ public class FragmentFormVisitas extends Fragment {
     private void restaurarEstado(Bundle estado) {
         try {
             pantallaRestaurada = true;
+
+            // TICKET 2547 (actividad 37827) - 2026-12-28: misma clave que tenia el formulario antes de que Android lo destruyera
+            claveVisitaFormulario = estado.getString(ST_CLAVE_VISITA, claveVisitaFormulario);
 
             currentPhotoPath = estado.getString(ST_FOTO_RUTA, currentPhotoPath);
             medidaRaices = estado.getString(ST_FOTO_MEDIDA, medidaRaices);
@@ -669,6 +691,11 @@ public class FragmentFormVisitas extends Fragment {
 
         ejecutarSeguro(() -> {
             try {
+                // TICKET 2547 (actividad 37827) - 2026-12-28: este formulario ya guardo su visita, no se guarda otra vez
+                if (visitaNuevaYaGuardada()) {
+                    handler.post(this::avisarVisitaGuardada);
+                    return;
+                }
                 List<Evaluaciones> evs = MainActivity.myAppDB.DaoEvaluaciones().getEvaluacionesByACObliga(Integer.parseInt(anexoCompleto.getAnexoContrato().getId_anexo_contrato()));
                 if (evs.isEmpty()) {
                     handler.post(() -> Utilidades.avisoListo(activity, "Falta algo", "Antes de guardar debes agregar una recomendacion para esta visita. ( estrella de arriba a la derecha )", "entiendo"));
@@ -696,6 +723,7 @@ public class FragmentFormVisitas extends Fragment {
 
                 if (anexosSimilares.isEmpty()) {
                     handler.post(() -> {
+                        if (!isAdded()) return; // TICKET 2547 (actividad 37827) - 2026-12-28: la pantalla se destruyo mientras se consultaba
                         if (sp_fenologico.getSelectedItem().toString().equals("MONITOREO")) {
                             saveVisitaMonitoreo(new ArrayList<String>());
                         } else {
@@ -703,7 +731,10 @@ public class FragmentFormVisitas extends Fragment {
                         }
                     });
                 } else {
-                    handler.post(() -> showAlertSeleccionAnexos(anexosSimilares, anexoCompleto));
+                    handler.post(() -> {
+                        if (!isAdded()) return; // TICKET 2547 (actividad 37827) - 2026-12-28: la pantalla se destruyo mientras se consultaba
+                        showAlertSeleccionAnexos(anexosSimilares, anexoCompleto);
+                    });
                 }
             } catch (Exception e) {
                 handler.post(() -> Utilidades.avisoListo(activity, "Problema", "No se pudo obtener datos de la evaluacion, por favor, vuelva a abrir y nuevamente la evaluacion." + e.getMessage(), "entiendo"));
@@ -801,6 +832,7 @@ public class FragmentFormVisitas extends Fragment {
                 idAnexoGuardar = prefs.getString(Utilidades.SHARED_VISIT_ANEXO_ID, "");
             }
             outState.putString(ST_ID_ANEXO, idAnexoGuardar);
+            outState.putString(ST_CLAVE_VISITA, claveVisitaFormulario); // TICKET 2547 (actividad 37827) - 2026-12-28
             outState.putInt(ST_ID_VISITA, (visitasCompletas != null && visitasCompletas.getVisitas() != null) ? visitasCompletas.getVisitas().getId_visita() : 0);
             outState.putString(ST_FOTO_RUTA, currentPhotoPath);
             outState.putString(ST_FOTO_MEDIDA, medidaRaices);
@@ -968,7 +1000,69 @@ public class FragmentFormVisitas extends Fragment {
         builder.show();
     }
 
+    // TICKET 2547 (actividad 37827) - 2026-12-28: true si la visita NUEVA de este formulario ya quedo guardada en la base del
+    // telefono. Para una visita abierta desde el listado (visitasCompletas != null) siempre es false: sigue su camino normal.
+    private boolean visitaNuevaYaGuardada() {
+        return visitasCompletas == null
+                && MainActivity.myAppDB.myDao().getVisitaByClaveUnica(claveVisitaFormulario) != null;
+    }
+
+    // TICKET 2547 (actividad 37827) - 2026-12-28: aviso de siempre tras guardar; lleva al listado al presionar Aceptar
+    private void avisarVisitaGuardada() {
+        showAlertForSave("Genial", "Se guardo todo como corresponde");
+    }
+
+    // TICKET 2547 (actividad 37827) - 2026-12-28: si Android recreo la pantalla con el aviso "Genial" abierto, el aviso se perdia
+    // y el formulario volvia editable aunque la visita ya estaba guardada. Se vuelve a mostrar el aviso. Mientras revisa se
+    // muestra "espere": si el guardado de la pantalla anterior aun no termina, no se puede editar algo que ya no se guardaria.
+    private void revisarVisitaGuardadaAlRestaurar() {
+        if (!pantallaRestaurada || visitasCompletas != null) return;
+        // la carga termina en segundo plano: si la pantalla ya se cerro, no hay donde mostrar el aviso (la app se cerraria)
+        if (!isAdded() || getView() == null) return;
+
+        esperaGuardado = new ProgressDialog(activity);
+        esperaGuardado.setTitle(getResources().getString(R.string.espere));
+        esperaGuardado.setCancelable(false);
+        esperaGuardado.show();
+
+        ejecutarSeguro(() -> {
+            boolean guardada = false;
+            try {
+                synchronized (GUARDADO_EN_CURSO) {
+                    guardada = visitaNuevaYaGuardada();
+                }
+            } catch (Exception e) {
+                // no bloquea el formulario: setOnSave() vuelve a revisar antes de guardar
+                Log.e("TICKET_2547", "No se pudo revisar si la visita ya estaba guardada", e);
+            }
+            final boolean mostrarAviso = guardada;
+            handler.post(() -> {
+                cerrarEsperaGuardado();
+                if (mostrarAviso && isAdded() && getView() != null) avisarVisitaGuardada();
+            });
+        });
+    }
+
+    private void cerrarEsperaGuardado() {
+        if (esperaGuardado != null && esperaGuardado.isShowing()) {
+            esperaGuardado.dismiss();
+        }
+        esperaGuardado = null;
+    }
+
+    // TICKET 2547 (actividad 37827) - 2026-12-28: si la pantalla se destruye mientras espera, se cierra el "espere" junto con ella
+    @Override
+    public void onDestroyView() {
+        cerrarEsperaGuardado();
+        super.onDestroyView();
+    }
+
     private void showAlertForSave(String title, String message) {
+        // TICKET 2547 (actividad 37827) - 2026-12-28: no se abre sobre una pantalla ya destruida (la app se cerraria) ni se
+        // apilan dos avisos iguales
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (avisoVisitaGuardada != null && avisoVisitaGuardada.isShowing()) return;
+
         View viewInfalted = LayoutInflater.from(activity).inflate(R.layout.alert_empty, null);
 
 
@@ -989,7 +1083,10 @@ public class FragmentFormVisitas extends Fragment {
 
             });
         });
-        builder22.setCancelable(true);
+        // TICKET 2547 (actividad 37827) - 2026-12-28: antes setCancelable(true): se cerraba tocando fuera o con "atras" y el
+        // formulario quedaba abierto con la visita ya guardada. Ahora solo se cierra con Aceptar, que vuelve al listado.
+        builder22.setCancelable(false);
+        avisoVisitaGuardada = builder22;
         builder22.show();
     }
 
@@ -1251,6 +1348,7 @@ public class FragmentFormVisitas extends Fragment {
         cargarSpinners();
         // TICKET 2515 (extra) - 2026-10-16: devuelve las listas desplegables a lo que habia elegido el usuario
         aplicarSpinnersRestaurados();
+        revisarVisitaGuardadaAlRestaurar(); // TICKET 2547 (actividad 37827) - 2026-12-28
         foto_raices.setOnClickListener(v -> preguntarFotoRaices());
 
         material_private.setOnClickListener(v -> {
@@ -1551,7 +1649,73 @@ public class FragmentFormVisitas extends Fragment {
     }
 
 
-    private void replicarVisita(Visitas visitas, List<String> idAcList) {
+    // TICKET 2547 (actividad 37827) - 2026-12-28: copia los ARCHIVOS de las fotos para cada anexo que replica la visita, antes de
+    // abrir la transaccion del guardado (copiar archivos dentro dejaria la base ocupada). Es el mismo codigo que estaba en
+    // replicarVisita(), sin el id de la visita copia, que todavia no existe. Devuelve las fotos por id de anexo.
+    private Map<String, List<Fotos>> copiarFotosParaReplicas(List<String> idAcList) {
+        Map<String, List<Fotos>> copias = new HashMap<>();
+        if (idAcList.isEmpty()) return copias;
+
+        // las mismas fotos que updateFotosWithVisita() asignara a la visita original
+        List<Fotos> fts = new ArrayList<>(MainActivity.myAppDB.myDao().getFotosByIdVisitaAndAnexo(0, anexoCompleto.getAnexoContrato().getId_anexo_contrato()));
+        if (visitasCompletas != null) {
+            fts.addAll(MainActivity.myAppDB.myDao().getFotosByIdVisita(visitasCompletas.getVisitas().getId_visita()));
+        }
+
+        for (String idAc : idAcList) {
+            List<Fotos> copiasAnexo = new ArrayList<>();
+            copias.put(idAc, copiasAnexo);
+            for (Fotos ft : fts) {
+                if (ft.getRuta() != null && !ft.getRuta().isEmpty()) {
+                    File originalFile = new File(ft.getRuta());
+                    if (originalFile.exists()) {
+                        String nuevoNombre = UUID.randomUUID().toString() + ".jpg";
+                        File destino = new File(originalFile.getParent(), nuevoNombre);
+                        try {
+                            java.nio.file.Files.copy(originalFile.toPath(), destino.toPath());
+                            Fotos fotoClonada = new Fotos();
+
+//                            setId_foto
+                            fotoClonada.setId_ficha_fotos(idAc);
+                            fotoClonada.setEstado_fotos(0);
+                            fotoClonada.setNombre_foto(nuevoNombre);
+                            fotoClonada.setRuta(destino.getAbsolutePath());
+                            fotoClonada.setAcepto_regla_raices(ft.getAcepto_regla_raices());
+                            fotoClonada.setMedida_raices(ft.getMedida_raices());
+                            fotoClonada.setTomada_foto(ft.getTomada_foto());
+                            fotoClonada.setId_dispo_foto(ft.getId_dispo_foto());
+                            fotoClonada.setCabecera_fotos(ft.getCabecera_fotos());
+                            fotoClonada.setFieldbook(ft.getFieldbook());
+                            fotoClonada.setVista(ft.getVista());
+                            fotoClonada.setPlano(ft.getPlano());
+                            fotoClonada.setFecha(ft.getFecha());
+                            fotoClonada.setHora(ft.getHora());
+                            fotoClonada.setFavorita(ft.isFavorita());
+                            copiasAnexo.add(fotoClonada);
+                        } catch (IOException ignore) {
+                        }
+                    }
+                }
+            }
+        }
+        return copias;
+    }
+
+    // TICKET 2547 (actividad 37827) - 2026-12-28: si el guardado no se concreto, borra los archivos copiados para las replicas
+    private void borrarCopiasFotos(Map<String, List<Fotos>> copias) {
+        for (List<Fotos> lista : copias.values()) {
+            for (Fotos ft : lista) {
+                if (!new File(ft.getRuta()).delete()) {
+                    Log.e("TICKET_2547", "No se pudo borrar la copia " + ft.getRuta());
+                }
+            }
+        }
+    }
+
+    // TICKET 2547 (actividad 37827) - 2026-12-28: se llama dentro de la transaccion del guardado. Devuelve las visitas copia para
+    // sincronizar sus fechas al terminar.
+    private List<Visitas> replicarVisita(Visitas visitas, List<String> idAcList, Map<String, List<Fotos>> copiasFotos) {
+        List<Visitas> replicas = new ArrayList<>();
         String claveUnicaOriginal = visitas.getClave_unica_visita();
         int idVisitaOriginal = visitas.getId_visita();
         for (String idAc : idAcList) {
@@ -1605,38 +1769,12 @@ public class FragmentFormVisitas extends Fragment {
             MainActivity.myAppDB.myDao().updateVisita(visitaNueva);
 
 //            fotos
-            List<Fotos> fts = MainActivity.myAppDB.myDao().getFotosByIdVisita(idVisitaOriginal);
-            for (Fotos ft : fts) {
-                if (ft.getRuta() != null && !ft.getRuta().isEmpty()) {
-                    File originalFile = new File(ft.getRuta());
-                    if (originalFile.exists()) {
-                        String nuevoNombre = UUID.randomUUID().toString() + ".jpg";
-                        File destino = new File(originalFile.getParent(), nuevoNombre);
-                        try {
-                            java.nio.file.Files.copy(originalFile.toPath(), destino.toPath());
-                            Fotos fotoClonada = new Fotos();
-
-//                            setId_foto
-                            fotoClonada.setId_visita_foto(visitaNueva.getId_visita());
-                            fotoClonada.setId_ficha_fotos(idAc);
-                            fotoClonada.setEstado_fotos(0);
-                            fotoClonada.setNombre_foto(nuevoNombre);
-                            fotoClonada.setRuta(destino.getAbsolutePath());
-                            fotoClonada.setAcepto_regla_raices(ft.getAcepto_regla_raices());
-                            fotoClonada.setMedida_raices(ft.getMedida_raices());
-                            fotoClonada.setTomada_foto(ft.getTomada_foto());
-                            fotoClonada.setId_dispo_foto(ft.getId_dispo_foto());
-                            fotoClonada.setCabecera_fotos(ft.getCabecera_fotos());
-                            fotoClonada.setFieldbook(ft.getFieldbook());
-                            fotoClonada.setVista(ft.getVista());
-                            fotoClonada.setPlano(ft.getPlano());
-                            fotoClonada.setFecha(ft.getFecha());
-                            fotoClonada.setHora(ft.getHora());
-                            fotoClonada.setFavorita(ft.isFavorita());
-                            MainActivity.myAppDB.myDao().insertFotos(fotoClonada);
-                        } catch (IOException ignore) {
-                        }
-                    }
+            // TICKET 2547 (actividad 37827) - 2026-12-28: los archivos ya se copiaron en copiarFotosParaReplicas()
+            List<Fotos> fotosCopia = copiasFotos.get(idAc);
+            if (fotosCopia != null) {
+                for (Fotos fotoClonada : fotosCopia) {
+                    fotoClonada.setId_visita_foto(visitaNueva.getId_visita());
+                    MainActivity.myAppDB.myDao().insertFotos(fotoClonada);
                 }
             }
 
@@ -1681,9 +1819,48 @@ public class FragmentFormVisitas extends Fragment {
             // TICKET 2491 - 2026-09-16: el Libro de Campo clonado arriba puede traer valores
             // para los identificadores 245/295 - sin esto, el anexo replicado (idAc) nunca
             // actualiza su propio anexo_correo_fechas, solo el anexo original de la visita.
-            sincronizarFechasEspecialesLC(Integer.parseInt(idAc), visitaNueva.getId_visita());
+            // TICKET 2547 (actividad 37827) - 2026-12-28: se agrega a la lista y se sincroniza al terminar la transaccion (guardarVisitaCompleta)
+            replicas.add(visitaNueva);
         }
 
+        return replicas;
+    }
+
+    // TICKET 2547 (actividad 37827) - 2026-12-28: guarda la visita, sus fotos, recomendaciones, libro de campo y replicas en una
+    // sola transaccion: o queda todo o no queda nada. Antes, si algo fallaba a la mitad, se avisaba "No se pudo guardar"
+    // pero la visita ya estaba creada y al reintentar se duplicaba. Lanza la excepcion para que la avise quien llama.
+    private void guardarVisitaCompleta(List<String> idAcs, Callable<Visitas> pasosGuardado) {
+        synchronized (GUARDADO_EN_CURSO) {
+            guardarVisitaEnTransaccion(idAcs, pasosGuardado);
+        }
+    }
+
+    private void guardarVisitaEnTransaccion(List<String> idAcs, Callable<Visitas> pasosGuardado) {
+        Map<String, List<Fotos>> copiasFotos = new HashMap<>();
+        List<Visitas> guardadas = new ArrayList<>();
+        boolean terminado = false;
+        try {
+            copiasFotos.putAll(copiarFotosParaReplicas(idAcs));
+            MainActivity.myAppDB.runInTransaction(() -> {
+                if (visitaNuevaYaGuardada()) return null; // otro guardado de este formulario se adelanto
+                Visitas original = pasosGuardado.call();
+                guardadas.add(original);
+                if (!idAcs.isEmpty()) {
+                    guardadas.addAll(replicarVisita(original, idAcs, copiasFotos));
+                }
+                return null;
+            });
+            terminado = !guardadas.isEmpty();
+        } finally {
+            if (!terminado) borrarCopiasFotos(copiasFotos);
+        }
+
+        // TICKET 2491 - 2026-09-16: recien aqui, con las visitas ya guardadas de verdad (original y replicas).
+        // TICKET 2547 (actividad 37827) - 2026-12-28: va fuera de la transaccion a proposito: atrapa sus propios errores, y un error
+        // atrapado dentro de una transaccion la anula en silencio (se perderia la visita).
+        for (Visitas v : guardadas) {
+            sincronizarFechasEspecialesLC(Integer.parseInt(v.getId_anexo_visita()), v.getId_visita());
+        }
     }
 
 
@@ -1711,7 +1888,7 @@ public class FragmentFormVisitas extends Fragment {
 
             try {
 
-                String claveUnica = (visitasCompletas != null) ? visitasCompletas.getVisitas().getClave_unica_visita() : UUID.randomUUID().toString();
+                String claveUnica = (visitasCompletas != null) ? visitasCompletas.getVisitas().getClave_unica_visita() : claveVisitaFormulario; // TICKET 2547 (actividad 37827) - 2026-12-28: antes UUID nuevo en cada guardado
                 AnexoContrato an = anexoCompleto.getAnexoContrato();
                 visitas.setTemporada(an.getTemporada_anexo());
 
@@ -1732,35 +1909,32 @@ public class FragmentFormVisitas extends Fragment {
 
                 visitas.setTipo_visita("MONITOREO");
 
-                long idVisita;
-                if (visitasCompletas != null) {
-                    idVisita = visitasCompletas.getVisitas().getId_visita();
-                    visitas.setId_visita((int) idVisita);
-                    visitas.setId_visita_local(visitasCompletas.getVisitas().getId_visita_local());
-                    MainActivity.myAppDB.myDao().updateVisita(visitas);
-                } else {
-                    idVisita = MainActivity.myAppDB.myDao().setVisita(visitas);
-                }
+                // TICKET 2547 (actividad 37827) - 2026-12-28: mismos pasos de antes, ahora en una sola transaccion
+                guardarVisitaCompleta(idAcs, () -> {
+                    long idVisita;
+                    if (visitasCompletas != null) {
+                        idVisita = visitasCompletas.getVisitas().getId_visita();
+                        visitas.setId_visita((int) idVisita);
+                        visitas.setId_visita_local(visitasCompletas.getVisitas().getId_visita_local());
+                        MainActivity.myAppDB.myDao().updateVisita(visitas);
+                    } else {
+                        idVisita = MainActivity.myAppDB.myDao().setVisita(visitas);
+                    }
 
 
-                long finalIdVisita = idVisita;
+                    long finalIdVisita = idVisita;
 
-                MainActivity.myAppDB.DaoEvaluaciones().updateEvaluacionesObligadas(Integer.parseInt(an.getId_anexo_contrato()), claveUnica);
-                MainActivity.myAppDB.myDao().updateFotosWithVisita((int) finalIdVisita, anexoCompleto.getAnexoContrato().getId_anexo_contrato());
-                MainActivity.myAppDB.myDao().updateDetallesToVisits((int) finalIdVisita);
-                // TICKET 2491 - 2026-09-16: recien aqui, con la visita ya guardada de verdad.
-                sincronizarFechasEspecialesLC(Integer.parseInt(an.getId_anexo_contrato()), (int) finalIdVisita);
-                Visitas visitas1 = MainActivity.myAppDB.myDao().getVisitas((int) finalIdVisita);
-                visitas1.setId_visita_local((int) idVisita);
-                MainActivity.myAppDB.myDao().updateVisita(visitas1);
+                    MainActivity.myAppDB.DaoEvaluaciones().updateEvaluacionesObligadas(Integer.parseInt(an.getId_anexo_contrato()), claveUnica);
+                    MainActivity.myAppDB.myDao().updateFotosWithVisita((int) finalIdVisita, anexoCompleto.getAnexoContrato().getId_anexo_contrato());
+                    MainActivity.myAppDB.myDao().updateDetallesToVisits((int) finalIdVisita);
+                    Visitas visitas1 = MainActivity.myAppDB.myDao().getVisitas((int) finalIdVisita);
+                    visitas1.setId_visita_local((int) idVisita);
+                    MainActivity.myAppDB.myDao().updateVisita(visitas1);
+                    return visitas1;
+                });
                 evaluacionAnterior.clean();
 
-
-                if (!idAcs.isEmpty()) {
-                    replicarVisita(visitas1, idAcs);
-                }
-
-                handler.post(() -> showAlertForSave("Genial", "Se guardo todo como corresponde"));
+                handler.post(this::avisarVisitaGuardada);
 
             } catch (Exception e) {
                 handler.post(() -> Utilidades.avisoListo(activity, "Falta algo", "No se pudo guardar " + e.getMessage(), "entiendo"));
@@ -1829,6 +2003,12 @@ public class FragmentFormVisitas extends Fragment {
         ejecutarSeguro(() -> {
 
             try {
+                // TICKET 2547 (actividad 37827) - 2026-12-28: antes de las validaciones, que ya no corresponden si la visita esta guardada
+                if (visitaNuevaYaGuardada()) {
+                    handler.post(this::avisarVisitaGuardada);
+                    return;
+                }
+
                 VisitasCompletas cc = MainActivity.myAppDB.myDao().getUltimaVisitaByAnexo(anexoCompleto.getAnexoContrato().getId_anexo_contrato());
                 if ((evaluacionAnterior.evaluacion == 0.0 || evaluacionAnterior.comentario.isEmpty()) && cc != null && cc.getVisitas() != null) {
                     handler.post(() -> Utilidades.avisoListo(activity, "Falta algo", "Antes de guardar debes realizar la evaluacion de la visita anterior. ( estrella de arriba a la derecha )", "entiendo"));
@@ -1890,44 +2070,40 @@ public class FragmentFormVisitas extends Fragment {
                 String fecha = Utilidades.fechaActualSinHora();
                 String hora = Utilidades.hora();
 
-                String claveUnica = (visitasCompletas != null) ? visitasCompletas.getVisitas().getClave_unica_visita() : UUID.randomUUID().toString();
+                String claveUnica = (visitasCompletas != null) ? visitasCompletas.getVisitas().getClave_unica_visita() : claveVisitaFormulario; // TICKET 2547 (actividad 37827) - 2026-12-28: antes UUID nuevo en cada guardado
 
                 visitas.setHora_visita(hora);
                 visitas.setFecha_visita(fecha);
 
                 visitas.setClave_unica_visita(claveUnica);
 
-                long idVis;
+                // TICKET 2547 (actividad 37827) - 2026-12-28: mismos pasos de antes, ahora en una sola transaccion
+                guardarVisitaCompleta(idAcs, () -> {
+                    long idVis;
 
-                if (visitasCompletas != null) {
-                    idVis = visitasCompletas.getVisitas().getId_visita();
-                    visitas.setId_visita(visitasCompletas.getVisitas().getId_visita());
-                    visitas.setId_visita_local(visitasCompletas.getVisitas().getId_visita());
-                    MainActivity.myAppDB.myDao().updateVisita(visitas);
+                    if (visitasCompletas != null) {
+                        idVis = visitasCompletas.getVisitas().getId_visita();
+                        visitas.setId_visita(visitasCompletas.getVisitas().getId_visita());
+                        visitas.setId_visita_local(visitasCompletas.getVisitas().getId_visita());
+                        MainActivity.myAppDB.myDao().updateVisita(visitas);
 
-                } else {
-                    idVis = MainActivity.myAppDB.myDao().setVisita(visitas);
-                }
+                    } else {
+                        idVis = MainActivity.myAppDB.myDao().setVisita(visitas);
+                    }
 
-                long finalIdVisita = idVis;
+                    long finalIdVisita = idVis;
 
 
-                MainActivity.myAppDB.DaoEvaluaciones().updateEvaluacionesGuardar(Integer.parseInt(an.getId_anexo_contrato()), claveUnica);
-                MainActivity.myAppDB.myDao().updateFotosWithVisita((int) finalIdVisita, anexoCompleto.getAnexoContrato().getId_anexo_contrato());
-                MainActivity.myAppDB.myDao().updateDetallesToVisits((int) finalIdVisita);
-                // TICKET 2491 - 2026-09-16: recien aqui, con la visita ya guardada de verdad.
-                sincronizarFechasEspecialesLC(Integer.parseInt(an.getId_anexo_contrato()), (int) finalIdVisita);
-                Visitas visitas1 = MainActivity.myAppDB.myDao().getVisitas((int) finalIdVisita);
-                visitas1.setId_visita_local(idVisita);
-                MainActivity.myAppDB.myDao().updateVisita(visitas1);
-
-                if (!idAcs.isEmpty()) {
-                    replicarVisita(visitas1, idAcs);
-                }
-
-                handler.post(() -> {
-                    showAlertForSave("Genial", "Se guardo todo como corresponde");
+                    MainActivity.myAppDB.DaoEvaluaciones().updateEvaluacionesGuardar(Integer.parseInt(an.getId_anexo_contrato()), claveUnica);
+                    MainActivity.myAppDB.myDao().updateFotosWithVisita((int) finalIdVisita, anexoCompleto.getAnexoContrato().getId_anexo_contrato());
+                    MainActivity.myAppDB.myDao().updateDetallesToVisits((int) finalIdVisita);
+                    Visitas visitas1 = MainActivity.myAppDB.myDao().getVisitas((int) finalIdVisita);
+                    visitas1.setId_visita_local(idVisita);
+                    MainActivity.myAppDB.myDao().updateVisita(visitas1);
+                    return visitas1;
                 });
+
+                handler.post(this::avisarVisitaGuardada);
             } catch (Exception e) {
                 handler.post(() -> Utilidades.avisoListo(activity, "Problemas", "No se pudo guardar la visita " + e.getMessage(), "entiendo"));
             }

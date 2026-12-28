@@ -57,7 +57,7 @@ import cl.smapdev.curimapu.clases.tablas.EstacionFloracionDetalle;
 
 public class Utilidades {
 
-    public static final String APPLICATION_VERSION = "6.1.16102026"; // cambio de version - TICKET 2494 y 2515 - 2026-10-06 / TICKET 2515 (extra) - 2026-10-16: 6.1.16102026
+    public static final String APPLICATION_VERSION = "6.1.28122026"; // cambio de version - TICKET 2494 y 2515 - 2026-10-06 / TICKET 2515 (extra) - 2026-10-16: 6.1.16102026 / TICKET 2547 (actividad 37827) - 2026-12-28: 6.1.28122026 (no se duplica la visita al guardar dos veces)
 
     public static final String FRAGMENT_INICIO = "fragmental_inicio";
     public static final String FRAGMENT_FICHAS = "fragment_fichas";
